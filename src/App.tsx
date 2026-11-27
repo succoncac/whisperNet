@@ -5,12 +5,47 @@ const TTL_MS = 30 * 60 * 1000;
 const BROADCAST_CHANNEL_NAME = 'ephemeral_public_board_sync_v1';
 const WINDOW_STEP = 80;
 
+// Server-authoritative clock offset so devices with skewed clocks always see exact <= 30:00 TTL
+let serverClockOffsetMs = 0;
+
+function getSyncedNow(): number {
+  return Date.now() + serverClockOffsetMs;
+}
+
 export interface PublicMessage {
   id: string;
   content: string;
   timestamp: number;
   expiresAt?: number;
   pending?: boolean;
+  /** Client-only React key kept strictly in memory to avoid DOM flicker when swapping optimistic nonce -> opaque server ID */
+  localKey?: string;
+}
+
+// Cryptographically random 128-bit ephemeral nonce (zero local clock, zero Math.random fingerprint)
+function generateClientNonce(): string {
+  if (typeof window !== 'undefined' && window.crypto && typeof window.crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
+  return `${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+}
+
+// Strict external URL validator: allows only http(s) and blocks credential-spoofed URLs (e.g. https://trusted.com@evil.com)
+function sanitizeExternalUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
 }
 
 // Low-overhead remaining time formatter with zero unnecessary allocations
@@ -95,6 +130,54 @@ function upsertMessageFast(
   return filterValidMessages([...prev, incoming], now);
 }
 
+// Swap local optimistic clientNonce entry to server-minted opaque ID while preserving React localKey (zero flicker)
+function confirmOptimisticMessage(
+  prev: PublicMessage[],
+  confirmed: PublicMessage,
+  clientNonce: string | undefined,
+  now: number
+): PublicMessage[] {
+  if (!clientNonce) {
+    return upsertMessageFast(prev, confirmed, now);
+  }
+  const cutoff = now - TTL_MS;
+  if (confirmed.timestamp < cutoff) return prev;
+
+  let matchedLocalKey: string | undefined;
+  let foundNonceIdx = -1;
+  let foundServerIdx = -1;
+
+  for (let i = prev.length - 1; i >= 0; i--) {
+    const cur = prev[i];
+    if (cur.id === confirmed.id) {
+      foundServerIdx = i;
+    }
+    if (cur.id === clientNonce || cur.localKey === clientNonce) {
+      foundNonceIdx = i;
+      matchedLocalKey = cur.localKey || clientNonce;
+    }
+  }
+
+  const nextRecord: PublicMessage = matchedLocalKey
+    ? { ...confirmed, pending: false, localKey: matchedLocalKey }
+    : { ...confirmed, pending: false };
+
+  if (foundNonceIdx !== -1 && foundServerIdx === -1) {
+    const prevOk = foundNonceIdx === 0 || prev[foundNonceIdx - 1].timestamp <= nextRecord.timestamp;
+    const nextOk =
+      foundNonceIdx === prev.length - 1 || nextRecord.timestamp <= prev[foundNonceIdx + 1].timestamp;
+    if (prevOk && nextOk) {
+      const next = prev.slice();
+      next[foundNonceIdx] = nextRecord;
+      return next;
+    }
+  }
+
+  const withoutNonce =
+    foundNonceIdx !== -1 ? prev.filter((_, idx) => idx !== foundNonceIdx) : prev;
+  return upsertMessageFast(withoutNonce, nextRecord, now);
+}
+
 // O(N) reconciliation helper keeping unconfirmed optimistic messages not yet on server
 function mergeServerMessages(
   prev: PublicMessage[],
@@ -102,10 +185,21 @@ function mergeServerMessages(
   now: number
 ): PublicMessage[] {
   const serverIds = new Set<string>();
+  const existingLocalKeys = new Map<string, string>();
+  for (let i = 0; i < prev.length; i++) {
+    const m = prev[i];
+    if (m.localKey) {
+      existingLocalKeys.set(m.id, m.localKey);
+    }
+  }
+
+  const normalizedServer: PublicMessage[] = [];
   for (let i = 0; i < serverMessages.length; i++) {
     const srv = serverMessages[i];
     if (srv && typeof srv.id === 'string') {
       serverIds.add(srv.id);
+      const localKey = existingLocalKeys.get(srv.id);
+      normalizedServer.push(localKey ? { ...srv, pending: false, localKey } : { ...srv, pending: false });
     }
   }
 
@@ -117,7 +211,7 @@ function mergeServerMessages(
     }
   }
 
-  return filterValidMessages([...serverMessages, ...pendingOnly], now);
+  return filterValidMessages([...normalizedServer, ...pendingOnly], now);
 }
 
 // High-performance micro-ticker that pauses when page is backgrounded to save CPU and battery on older hardware
@@ -139,13 +233,19 @@ class MicroTicker {
     };
   }
 
+  emitNow() {
+    if (this.listeners.size === 0) return;
+    const now = getSyncedNow();
+    this.listeners.forEach((fn) => fn(now));
+  }
+
   private start() {
     if (this.intervalId !== null || typeof window === 'undefined') return;
     this.intervalId = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return; // Suspend ticking while screen is off or tab is backgrounded
       }
-      const now = Date.now();
+      const now = getSyncedNow();
       this.listeners.forEach((fn) => fn(now));
     }, 1000);
   }
@@ -159,7 +259,18 @@ class MicroTicker {
 }
 const globalTicker = new MicroTicker();
 
-// Isolated Countdown Badge: Only updates this isolated span every second, preventing parent list re-renders
+function syncServerClock(serverTime?: unknown) {
+  if (typeof serverTime === 'number' && Number.isFinite(serverTime) && serverTime > 0) {
+    const nextOffset = serverTime - Date.now();
+    const driftChanged = Math.abs(nextOffset - serverClockOffsetMs) >= 500;
+    serverClockOffsetMs = nextOffset;
+    if (driftChanged) {
+      globalTicker.emitNow();
+    }
+  }
+}
+
+// Isolated Countdown Badge: Strictly clamped to [00:00, 30:00] using server-synced clock
 interface CountdownBadgeProps {
   timestamp: number;
   pending?: boolean;
@@ -167,17 +278,17 @@ interface CountdownBadgeProps {
 
 const CountdownBadge = memo(function CountdownBadge({ timestamp, pending }: CountdownBadgeProps) {
   const [displayTtl, setDisplayTtl] = useState<string>(() =>
-    formatRemainingTtl(Math.max(0, timestamp + TTL_MS - Date.now()))
+    formatRemainingTtl(Math.min(TTL_MS, Math.max(0, timestamp + TTL_MS - getSyncedNow())))
   );
 
   useEffect(() => {
     const updateCountdown = (now: number) => {
-      const remainingMs = Math.max(0, timestamp + TTL_MS - now);
+      const remainingMs = Math.min(TTL_MS, Math.max(0, timestamp + TTL_MS - now));
       const formatted = formatRemainingTtl(remainingMs);
       setDisplayTtl((prev) => (prev === formatted ? prev : formatted));
     };
 
-    updateCountdown(Date.now());
+    updateCountdown(getSyncedNow());
     return globalTicker.subscribe(updateCountdown);
   }, [timestamp]);
 
@@ -227,24 +338,29 @@ function renderFormattedMessage(
     }
 
     const lowerLink = linkUrl.toLowerCase();
-    const targetUrl =
+    const candidateUrl =
       lowerLink.startsWith('http://') || lowerLink.startsWith('https://')
         ? linkUrl
         : `https://${linkUrl}`;
+    const safeTargetUrl = sanitizeExternalUrl(candidateUrl);
 
-    parts.push(
-      <button
-        key={matchIndex}
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onUrlClick(targetUrl);
-        }}
-        className="text-sky-400 hover:text-sky-300 active:text-sky-200 underline decoration-sky-400/50 hover:decoration-sky-300 underline-offset-[3px] break-all font-medium transition-colors duration-150 cursor-pointer inline text-left p-0 bg-transparent border-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 rounded-sm"
-      >
-        {linkUrl}
-      </button>
-    );
+    if (safeTargetUrl) {
+      parts.push(
+        <button
+          key={matchIndex}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onUrlClick(safeTargetUrl);
+          }}
+          className="text-sky-400 hover:text-sky-300 active:text-sky-200 underline decoration-sky-400/50 hover:decoration-sky-300 underline-offset-[3px] break-all font-medium transition-colors duration-150 cursor-pointer inline text-left p-0 bg-transparent border-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 rounded-sm"
+        >
+          {linkUrl}
+        </button>
+      );
+    } else {
+      parts.push(linkUrl);
+    }
 
     if (trailingPunctuation) {
       parts.push(trailingPunctuation);
@@ -563,13 +679,18 @@ export default function App() {
     }
   }, []);
 
-  // Fetch active public messages (< 30 minutes old)
+  // Fetch active public messages (< 30 minutes old) with zero credentials/referrer/cache trace
   const fetchMessages = useCallback(async () => {
     try {
-      const res = await fetch('/api/messages');
+      const res = await fetch('/api/messages', {
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        cache: 'no-store',
+      });
       const data = await res.json();
       if (data && data.ok && Array.isArray(data.messages)) {
-        const now = Date.now();
+        syncServerClock(data.serverTime ?? data.timestamp);
+        const now = getSyncedNow();
         setMessages((prev) => mergeServerMessages(prev, data.messages, now));
       }
     } catch {
@@ -579,23 +700,29 @@ export default function App() {
     }
   }, []);
 
-  // Send a single message over HTTP POST fallback and reconcile state
+  // Send a single message over HTTP POST fallback and reconcile opaque server ID
   const postMessageHttp = useCallback(
     async (msg: PublicMessage): Promise<boolean> => {
+      const clientNonce = msg.localKey || msg.id;
       try {
         const res = await fetch('/api/messages', {
           method: 'POST',
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer',
+          cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: msg.id, content: msg.content }),
+          body: JSON.stringify({ clientNonce, content: msg.content }),
         });
         const data = await res.json();
         if (res.ok && data && data.ok && data.message) {
-          clearAckTimer(msg.id);
+          syncServerClock(data.serverTime ?? data.timestamp);
+          clearAckTimer(clientNonce);
           const confirmed: PublicMessage = { ...data.message, pending: false };
-          setMessages((prev) => upsertMessageFast(prev, confirmed, Date.now()));
+          setMessages((prev) => confirmOptimisticMessage(prev, confirmed, clientNonce, getSyncedNow()));
           try {
             broadcastChannelRef.current?.postMessage({
-              type: 'message:created',
+              type: 'message:ack',
+              clientNonce,
               message: confirmed,
             });
           } catch {
@@ -614,32 +741,33 @@ export default function App() {
   // Send via active WebSocket with automatic 1.5s ACK fallback to HTTP/offline queue
   const sendWithWsOrFallback = useCallback(
     (msg: PublicMessage) => {
+      const clientNonce = msg.localKey || msg.id;
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
         try {
-          pendingAckMsgsRef.current.set(msg.id, msg);
+          pendingAckMsgsRef.current.set(clientNonce, msg);
           ws.send(
             JSON.stringify({
               type: 'message:send',
-              id: msg.id,
+              clientNonce,
               content: msg.content,
             })
           );
 
-          if (!ackTimeoutsRef.current.has(msg.id)) {
+          if (!ackTimeoutsRef.current.has(clientNonce)) {
             const fallbackTimer = window.setTimeout(async () => {
-              ackTimeoutsRef.current.delete(msg.id);
-              pendingAckMsgsRef.current.delete(msg.id);
+              ackTimeoutsRef.current.delete(clientNonce);
+              pendingAckMsgsRef.current.delete(clientNonce);
               const ok = await postMessageHttp(msg);
               if (!ok) {
                 enqueueOfflineMessage(msg);
               }
             }, 1500);
-            ackTimeoutsRef.current.set(msg.id, fallbackTimer);
+            ackTimeoutsRef.current.set(clientNonce, fallbackTimer);
           }
           return;
         } catch {
-          pendingAckMsgsRef.current.delete(msg.id);
+          pendingAckMsgsRef.current.delete(clientNonce);
           // Fall through to immediate HTTP POST
         }
       }
@@ -666,33 +794,34 @@ export default function App() {
 
     for (let i = 0; i < queueSnapshot.length; i++) {
       const item = queueSnapshot[i];
-      if (Date.now() - item.timestamp >= TTL_MS) continue;
+      if (getSyncedNow() - item.timestamp >= TTL_MS) continue;
+      const clientNonce = item.localKey || item.id;
 
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
         try {
-          pendingAckMsgsRef.current.set(item.id, item);
+          pendingAckMsgsRef.current.set(clientNonce, item);
           ws.send(
             JSON.stringify({
               type: 'message:send',
-              id: item.id,
+              clientNonce,
               content: item.content,
             })
           );
-          if (!ackTimeoutsRef.current.has(item.id)) {
+          if (!ackTimeoutsRef.current.has(clientNonce)) {
             const timer = window.setTimeout(async () => {
-              ackTimeoutsRef.current.delete(item.id);
-              pendingAckMsgsRef.current.delete(item.id);
+              ackTimeoutsRef.current.delete(clientNonce);
+              pendingAckMsgsRef.current.delete(clientNonce);
               const ok = await postMessageHttp(item);
               if (!ok) {
                 enqueueOfflineMessage(item);
               }
             }, 1500);
-            ackTimeoutsRef.current.set(item.id, timer);
+            ackTimeoutsRef.current.set(clientNonce, timer);
           }
           continue;
         } catch {
-          pendingAckMsgsRef.current.delete(item.id);
+          pendingAckMsgsRef.current.delete(clientNonce);
           // Fall through to HTTP fallback
         }
       }
@@ -720,8 +849,14 @@ export default function App() {
         try {
           const payload = event.data;
           if (!payload || typeof payload !== 'object') return;
-          if (payload.type === 'message:created' && payload.message) {
-            const now = Date.now();
+          const now = getSyncedNow();
+          if (payload.type === 'message:ack' && payload.message) {
+            const clientNonce = typeof payload.clientNonce === 'string' ? payload.clientNonce : undefined;
+            if (clientNonce) clearAckTimer(clientNonce);
+            setMessages((prev) =>
+              confirmOptimisticMessage(prev, { ...payload.message, pending: false }, clientNonce, now)
+            );
+          } else if (payload.type === 'message:created' && payload.message) {
             setMessages((prev) => upsertMessageFast(prev, payload.message, now));
           }
         } catch {
@@ -740,7 +875,7 @@ export default function App() {
     } catch {
       broadcastChannelRef.current = null;
     }
-  }, []);
+  }, [clearAckTimer]);
 
   // Real-time WebSocket stream with zombie-socket pong watchdog, fast reconnect & immediate drop fallback
   useEffect(() => {
@@ -770,7 +905,7 @@ export default function App() {
       const pendingList = Array.from(pendingAckMsgsRef.current.values());
       for (let i = 0; i < pendingList.length; i++) {
         const item = pendingList[i];
-        clearAckTimer(item.id);
+        clearAckTimer(item.localKey || item.id);
         void (async () => {
           const ok = await postMessageHttp(item);
           if (!ok) {
@@ -837,16 +972,29 @@ export default function App() {
           clearPongWatchdog();
           try {
             const data = JSON.parse(String(event.data));
-            const now = Date.now();
+            syncServerClock(data.serverTime ?? data.timestamp);
+            const now = getSyncedNow();
 
             if (data.type === 'pong') {
               return;
             }
 
-            if (
-              (data.type === 'message:created' || data.type === 'message:ack') &&
-              data.message
-            ) {
+            if (data.type === 'message:ack' && data.message) {
+              const clientNonce = typeof data.clientNonce === 'string' ? data.clientNonce : data.message.id;
+              clearAckTimer(clientNonce);
+              const confirmed: PublicMessage = { ...data.message, pending: false };
+              setMessages((prev) => confirmOptimisticMessage(prev, confirmed, clientNonce, now));
+              setHasLoadedOnce(true);
+              try {
+                broadcastChannelRef.current?.postMessage({
+                  type: 'message:ack',
+                  clientNonce,
+                  message: confirmed,
+                });
+              } catch {
+                // Ignore BroadcastChannel errors
+              }
+            } else if (data.type === 'message:created' && data.message) {
               clearAckTimer(data.message.id);
               const incoming: PublicMessage = { ...data.message, pending: false };
               setMessages((prev) => upsertMessageFast(prev, incoming, now));
@@ -945,24 +1093,17 @@ export default function App() {
     };
   }, [clearAckTimer, enqueueOfflineMessage, fetchMessages, flushOfflineQueue, postMessageHttp]);
 
-  // Low-frequency TTL expiration cleaner (runs every 10s, skips when hidden or empty)
+  // Exact 1-second 30-minute TTL expiration cleaner (O(1) fast-path, zero re-render if nothing expired)
   useEffect(() => {
     const purgeInterval = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      const cutoff = Date.now() - TTL_MS;
+      const cutoff = getSyncedNow() - TTL_MS;
       setMessages((prev) => {
         if (prev.length === 0) return prev;
-        let hasExpired = false;
-        for (let i = 0; i < prev.length; i++) {
-          if (prev[i].timestamp < cutoff) {
-            hasExpired = true;
-            break;
-          }
-        }
-        if (!hasExpired) return prev;
-        return prev.filter((m) => m.timestamp >= cutoff);
+        if (prev[0].timestamp > cutoff) return prev;
+        return prev.filter((m) => m.timestamp > cutoff);
       });
-    }, 10000);
+    }, 1000);
     return () => window.clearInterval(purgeInterval);
   }, []);
 
@@ -982,10 +1123,11 @@ export default function App() {
 
   // 0-frame instant auto-scroll via useLayoutEffect when a new latest message arrives
   const prevLenRef = useRef<number>(0);
-  const prevLastMsgIdRef = useRef<string | null>(null);
-  const lastMsgId = messages.length > 0 ? messages[messages.length - 1].id : null;
+  const prevLastMsgKeyRef = useRef<string | null>(null);
+  const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+  const lastMsgKey = lastMsg ? (lastMsg.localKey || lastMsg.id) : null;
   useLayoutEffect(() => {
-    const hasNewTail = lastMsgId !== null && lastMsgId !== prevLastMsgIdRef.current;
+    const hasNewTail = lastMsgKey !== null && lastMsgKey !== prevLastMsgKeyRef.current;
     const grew = messages.length > prevLenRef.current;
     if (hasNewTail || grew) {
       if (isNearBottomRef.current) {
@@ -999,19 +1141,20 @@ export default function App() {
       }
     }
     prevLenRef.current = messages.length;
-    prevLastMsgIdRef.current = lastMsgId;
-  }, [lastMsgId, messages.length, scrollToBottomInstant]);
+    prevLastMsgKeyRef.current = lastMsgKey;
+  }, [lastMsgKey, messages.length, scrollToBottomInstant]);
 
-  // Zero-Latency Non-Blocking Message Dispatch (WebSocket-First with HTTP fallback)
+  // Zero-Latency Non-Blocking Message Dispatch (CSPRNG local nonce -> server-minted opaque ID)
   const dispatchMessage = useCallback(
     (rawText: string) => {
       const text = rawText.trim();
       if (!text) return;
 
-      const now = Date.now();
-      const msgId = `MSG-${now}-${Math.random().toString(36).substring(2, 9).toUpperCase()}`;
+      const now = getSyncedNow();
+      const clientNonce = generateClientNonce();
       const optimisticMsg: PublicMessage = {
-        id: msgId,
+        id: clientNonce,
+        localKey: clientNonce,
         content: text,
         timestamp: now,
         expiresAt: now + TTL_MS,
@@ -1098,7 +1241,7 @@ export default function App() {
           </div>
         ) : (
           visibleMessages.map((msg) => (
-            <MessageRow key={msg.id} msg={msg} onUrlClick={handleUrlClick} />
+            <MessageRow key={msg.localKey || msg.id} msg={msg} onUrlClick={handleUrlClick} />
           ))
         )}
       </div>
@@ -1164,6 +1307,8 @@ export default function App() {
               placeholder="Write a message..."
               maxLength={2000}
               autoComplete="off"
+              autoCorrect="off"
+              spellCheck={false}
               enterKeyHint="send"
               className="min-w-0 flex-1 min-h-[40px] max-h-36 resize-none overflow-y-auto py-2 text-base sm:text-[14.5px] leading-relaxed bg-transparent text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
             />
@@ -1244,19 +1389,16 @@ export default function App() {
               >
                 Cancel
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const urlToOpen = pendingLink;
-                  setPendingLink(null);
-                  if (urlToOpen) {
-                    window.open(urlToOpen, '_blank', 'noopener,noreferrer');
-                  }
-                }}
-                className="flex-1 min-h-[44px] py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 active:scale-[0.98] text-sm font-medium text-white shadow-lg shadow-sky-950/50 transition-all duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-400"
+              <a
+                href={pendingLink}
+                target="_blank"
+                rel="noopener noreferrer nofollow"
+                referrerPolicy="no-referrer"
+                onClick={() => setPendingLink(null)}
+                className="flex-1 min-h-[44px] py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 active:scale-[0.98] text-sm font-medium text-white shadow-lg shadow-sky-950/50 transition-all duration-150 cursor-pointer flex items-center justify-center text-center focus-visible:outline-2 focus-visible:outline-sky-400"
               >
                 Continue
-              </button>
+              </a>
             </div>
           </div>
         </div>

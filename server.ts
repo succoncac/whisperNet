@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'http';
+import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
@@ -14,6 +15,11 @@ const __dirname = path.dirname(__filename);
 // Strict 30-Minute Ephemeral Message Lifetime (1,800,000 ms)
 const TTL_MS = 30 * 60 * 1000;
 const MAX_MESSAGES_IN_RAM = 500;
+const NONCE_DEDUP_TTL_MS = 60 * 1000;
+const MAX_NONCE_ENTRIES = 1000;
+
+// Strip dangerous ASCII control chars and Unicode Bidi overrides (prevents URL spoofing & invisible watermarks)
+const UNSAFE_CHARS_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 
 export interface EphemeralMessage {
   id: string;
@@ -22,31 +28,86 @@ export interface EphemeralMessage {
   expiresAt: number;
 }
 
-// Pure In-Memory Ephemeral RAM Message Store
+interface NonceEntry {
+  record: EphemeralMessage;
+  expiresAt: number;
+}
+
+interface RateBucket {
+  tokens: number;
+  lastRefill: number;
+}
+
+// Pure In-Memory Ephemeral RAM Message Store (Zero database, zero disk logs, zero sender metadata)
 let memoryMessages: EphemeralMessage[] = [];
 
+// Short-lived idempotency map (clientNonce -> server-minted opaque record); never broadcast to other users
+const nonceDedupMap = new Map<string, NonceEntry>();
+
 function purgeExpiredMessages(): number {
-  const cutoff = Date.now() - TTL_MS;
-  const before = memoryMessages.length;
-  memoryMessages = memoryMessages.filter((msg) => msg.timestamp >= cutoff);
-  return before - memoryMessages.length;
+  const now = Date.now();
+  const cutoff = now - TTL_MS;
+  let removed = 0;
+
+  // O(1) fast-path check: messages are ordered chronologically by server timestamp
+  if (memoryMessages.length > 0 && memoryMessages[0].timestamp <= cutoff) {
+    const before = memoryMessages.length;
+    memoryMessages = memoryMessages.filter((msg) => msg.timestamp > cutoff);
+    removed = before - memoryMessages.length;
+  }
+
+  // Purge expired idempotency nonces so no temporary correlation tokens linger in RAM
+  if (nonceDedupMap.size > 0) {
+    for (const [key, entry] of nonceDedupMap) {
+      if (entry.expiresAt <= now || entry.record.timestamp <= cutoff) {
+        nonceDedupMap.delete(key);
+      }
+    }
+  }
+
+  return removed;
+}
+
+function sanitizeMessageContent(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(UNSAFE_CHARS_REGEX, '').trim();
+}
+
+function sanitizeClientNonce(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 64) return undefined;
+  return /^[A-Za-z0-9_-]+$/.test(trimmed) ? trimmed : undefined;
+}
+
+function mintOpaqueMessageId(): string {
+  // 96-bit CSPRNG opaque hex ID: zero timestamp, zero sequence counter, zero sender fingerprint
+  return crypto.randomBytes(12).toString('hex');
 }
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('etag', false);
   app.set('trust proxy', 1);
   const server = http.createServer(app);
 
-  // Disable perMessageDeflate for instant sub-millisecond WebSocket frame delivery
+  // Disable perMessageDeflate for instant sub-millisecond WebSocket frame delivery & cap frame size
   const wss = new WebSocketServer({
     server,
     path: '/ws',
     perMessageDeflate: false,
+    maxPayload: 16 * 1024,
   });
 
-  // Enable TCP_NODELAY (disable Nagle's algorithm) on all incoming connections for zero-latency packet push
+  wss.on('error', () => {
+    // Prevent unhandled server socket errors from crashing process without logging client metadata
+  });
+
+  // Enable TCP_NODELAY and TCP keep-alive on all incoming connections for zero-latency packet push
   server.on('connection', (socket) => {
     socket.setNoDelay(true);
+    socket.setKeepAlive(true, 15000);
   });
 
   const allowedOriginsRaw = process.env.ALLOWED_ORIGINS || '*';
@@ -55,7 +116,13 @@ async function startServer() {
     .map((o) => o.trim())
     .filter(Boolean);
 
-  // Forced HTTP -> HTTPS 301 Redirect & HSTS + CORS Middleware
+  function isOriginAllowed(origin?: string): boolean {
+    if (allowedOrigins.includes('*')) return true;
+    if (!origin) return true;
+    return allowedOrigins.includes(origin);
+  }
+
+  // Forced HTTP -> HTTPS 301 Redirect, Privacy/Security Headers & CORS Middleware (Zero IP/request logging)
   app.use((req, res, next) => {
     const hostHeader = String(req.headers.host || '');
     const hostname = hostHeader.split(':')[0].toLowerCase();
@@ -80,6 +147,15 @@ async function startServer() {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
     }
 
+    // Strict privacy & anti-fingerprinting headers on every response
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=(), interest-cohort=(), browsing-topics=(), payment=(), usb=(), bluetooth=()'
+    );
+
     const origin = req.headers.origin;
     if (allowedOrigins.includes('*')) {
       res.setHeader('Access-Control-Allow-Origin', origin || '*');
@@ -88,11 +164,12 @@ async function startServer() {
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
       res.setHeader('Pragma', 'no-cache');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
     }
+
     if (req.method === 'OPTIONS') {
       res.status(200).json({ ok: true });
       return;
@@ -100,7 +177,7 @@ async function startServer() {
     next();
   });
 
-  app.use(express.json({ limit: '64kb' }));
+  app.use(express.json({ limit: '16kb' }));
 
   // Ensure malformed JSON body requests always return strict JSON instead of default Express HTML error
   app.use(
@@ -120,6 +197,23 @@ async function startServer() {
 
   const clients = new Set<WebSocket>();
   const aliveSockets = new WeakMap<WebSocket, boolean>();
+  // Zero-IP ephemeral per-socket rate limiter (garbage-collected immediately on disconnect)
+  const socketRateBuckets = new WeakMap<WebSocket, RateBucket>();
+
+  function consumeSocketToken(ws: WebSocket): boolean {
+    const now = Date.now();
+    const capacity = 10;
+    const refillPerMs = 2.5 / 1000;
+    const bucket = socketRateBuckets.get(ws) || { tokens: capacity, lastRefill: now };
+    const elapsed = Math.max(0, now - bucket.lastRefill);
+    const tokens = Math.min(capacity, bucket.tokens + elapsed * refillPerMs);
+    if (tokens < 1) {
+      socketRateBuckets.set(ws, { tokens, lastRefill: now });
+      return false;
+    }
+    socketRateBuckets.set(ws, { tokens: tokens - 1, lastRefill: now });
+    return true;
+  }
 
   function broadcast(payload: Record<string, unknown>, excludeClient?: WebSocket) {
     if (clients.size === 0) return;
@@ -135,25 +229,27 @@ async function startServer() {
   }
 
   function appendMessage(
-    rawContent: string,
-    rawClientId?: string,
+    rawContent: unknown,
+    rawClientNonce?: unknown,
     senderWs?: WebSocket
   ): EphemeralMessage | null {
     purgeExpiredMessages();
-    const content = String(rawContent || '').trim();
+    const content = sanitizeMessageContent(rawContent);
     if (!content) return null;
     const truncated = content.slice(0, 2000);
     const now = Date.now();
-    const id =
-      rawClientId && typeof rawClientId === 'string' && rawClientId.trim().length > 0
-        ? rawClientId.trim().slice(0, 64)
-        : `MSG-${now}-${Math.random().toString(36).substring(2, 9).toUpperCase()}`;
+    const clientNonce = sanitizeClientNonce(rawClientNonce);
 
-    const existing = memoryMessages.find((m) => m.id === id);
-    if (existing) return existing;
+    // Idempotent retry check without ever leaking clientNonce to other clients
+    if (clientNonce) {
+      const existingEntry = nonceDedupMap.get(clientNonce);
+      if (existingEntry && existingEntry.expiresAt > now) {
+        return existingEntry.record;
+      }
+    }
 
     const record: EphemeralMessage = {
-      id,
+      id: mintOpaqueMessageId(),
       content: truncated,
       timestamp: now,
       expiresAt: now + TTL_MS,
@@ -164,12 +260,24 @@ async function startServer() {
       memoryMessages = memoryMessages.slice(-MAX_MESSAGES_IN_RAM);
     }
 
-    // Immediate broadcast to all other connected WebSocket clients (sender receives single message:ack)
+    if (clientNonce) {
+      if (nonceDedupMap.size >= MAX_NONCE_ENTRIES) {
+        const oldestKey = nonceDedupMap.keys().next().value;
+        if (oldestKey) nonceDedupMap.delete(oldestKey);
+      }
+      nonceDedupMap.set(clientNonce, {
+        record,
+        expiresAt: now + NONCE_DEDUP_TTL_MS,
+      });
+    }
+
+    // Broadcast ONLY server-minted opaque record to all other connected clients (zero sender metadata)
     broadcast(
       {
         type: 'message:created',
         message: record,
         ttlMs: TTL_MS,
+        serverTime: now,
       },
       senderWs
     );
@@ -177,7 +285,7 @@ async function startServer() {
     return record;
   }
 
-  // Server-side automatic 30-minute TTL sweeper every 5 seconds
+  // Server-side exact 30-minute TTL sweeper every 1 second (O(1) fast-path when nothing expired)
   setInterval(() => {
     const purged = purgeExpiredMessages();
     if (purged > 0) {
@@ -185,9 +293,10 @@ async function startServer() {
         type: 'messages:sync',
         messages: memoryMessages,
         ttlMs: TTL_MS,
+        serverTime: Date.now(),
       });
     }
-  }, 5000);
+  }, 1000);
 
   // Dead-socket heartbeat sweeper every 30 seconds to free ghost connections on mobile networks
   setInterval(() => {
@@ -213,6 +322,11 @@ async function startServer() {
   }, 30000);
 
   wss.on('connection', (ws: WebSocket, req) => {
+    if (!isOriginAllowed(req.headers.origin)) {
+      ws.close(1008, 'Origin not allowed');
+      return;
+    }
+
     req.socket?.setNoDelay?.(true);
     purgeExpiredMessages();
     clients.add(ws);
@@ -228,6 +342,7 @@ async function startServer() {
           type: 'messages:sync',
           messages: memoryMessages,
           ttlMs: TTL_MS,
+          serverTime: Date.now(),
         })
       );
     }
@@ -236,23 +351,26 @@ async function startServer() {
       aliveSockets.set(ws, true);
       try {
         const data = JSON.parse(String(raw));
+        if (!data || typeof data !== 'object') return;
+
         if (data.type === 'ping') {
           if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'pong', timestamp: Date.now() }));
+            const now = Date.now();
+            ws.send(JSON.stringify({ type: 'pong', timestamp: now, serverTime: now }));
           }
-        } else if (data.type === 'message:send' && data.content) {
-          const record = appendMessage(
-            String(data.content),
-            data.id ? String(data.id) : undefined,
-            ws
-          );
+        } else if (data.type === 'message:send' && typeof data.content === 'string') {
+          if (!consumeSocketToken(ws)) return;
+          const clientNonce = sanitizeClientNonce(data.clientNonce ?? data.id);
+          const record = appendMessage(data.content, clientNonce, ws);
           if (record && ws.readyState === WebSocket.OPEN) {
             ws.send(
               JSON.stringify({
                 type: 'message:ack',
                 id: record.id,
+                clientNonce,
                 message: record,
                 ttlMs: TTL_MS,
+                serverTime: Date.now(),
               })
             );
           }
@@ -274,19 +392,29 @@ async function startServer() {
   // GET /api/messages (and /api/global/messages alias)
   app.get(['/api/messages', '/api/global/messages'], (_req, res) => {
     purgeExpiredMessages();
+    const now = Date.now();
     res.status(200).json({
       ok: true,
       ttlMs: TTL_MS,
       messages: memoryMessages,
-      timestamp: Date.now(),
+      timestamp: now,
+      serverTime: now,
     });
   });
 
   // POST /api/messages (and /api/global/messages alias)
   app.post(['/api/messages', '/api/global/messages'], (req, res) => {
     try {
-      const content = String(req.body?.content || '').trim();
-      const clientId = req.body?.id ? String(req.body.id) : undefined;
+      if (typeof req.body?.content !== 'string') {
+        res.status(400).json({
+          ok: false,
+          error: 'Message content must be a string.',
+        });
+        return;
+      }
+
+      const content = sanitizeMessageContent(req.body.content);
+      const clientNonce = sanitizeClientNonce(req.body?.clientNonce ?? req.body?.id);
 
       if (!content) {
         res.status(400).json({
@@ -304,12 +432,15 @@ async function startServer() {
         return;
       }
 
-      const record = appendMessage(content, clientId);
+      const record = appendMessage(content, clientNonce);
+      const now = Date.now();
       res.status(200).json({
         ok: true,
+        clientNonce,
         message: record,
         ttlMs: TTL_MS,
-        timestamp: Date.now(),
+        timestamp: now,
+        serverTime: now,
       });
     } catch {
       res.status(500).json({

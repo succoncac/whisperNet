@@ -26,4 +26,8 @@
 - Layout thrashing khi gõ ở textarea (`height = 'auto'` mỗi phím) và đối soát `O(N^2)` → chỉ reset `auto` khi thu gọn nội dung, dùng `Set` cho đối soát `O(N)`, và windowing 80 tin nhắn DOM để giữ 60fps trên máy yếu.
 - Khắc phục `-webkit-user-select: text` cho `.select-text` trên trình duyệt di động và bỏ `backdrop-blur`/`animate-pulse` tốn GPU.
 - Khắc phục WebSocket zombie (half-open không báo `close`) bằng ping/pong watchdog 3.5s, `TCP_NODELAY` + `setKeepAlive`, fallback HTTP ngay khi mất kết nối, `upsertMessageFast` `O(1)` không re-sort toàn bộ danh sách, và `useLayoutEffect` cập nhật cuộn 0-frame.
+- Gia cố ẩn danh tuyệt đối (zero-linkability): thay ID chứa giờ thiết bị bằng ID hex 96-bit ngẫu nhiên sinh bởi server (`crypto.randomBytes`), client dùng `clientNonce` CSPRNG chỉ gửi riêng để đối soát `ACK` (không broadcast ra người khác), tắt `x-powered-by`/`etag`, thêm `Referrer-Policy: no-referrer`, `X-DNS-Prefetch-Control: off`, `Permissions-Policy`, lọc ký tự điều khiển & Bidi override, rate-limit theo socket trong RAM (không lưu IP), `fetch` `credentials: 'omit'` + `no-store`, tắt `spellCheck`/`autoCorrect`, và đổi nút `Continue` sang thẻ `<a rel="noopener noreferrer nofollow" referrerPolicy="no-referrer">` kèm lọc URL chống giả mạo userinfo.
+- Sửa lỗi đếm ngược hiển thị quá 30 phút (ví dụ 35:00) do lệch đồng hồ giữa máy người dùng và server → đồng bộ `serverClockOffsetMs` từ `serverTime` trên mọi phản hồi WS/HTTP, khóa cứng ngưỡng hiển thị `<= 30:00`, và quét xóa đúng từng giây (1000ms) cả client lẫn server với kiểm tra `O(1)`.
+
+
 
