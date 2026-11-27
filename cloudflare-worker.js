@@ -3,7 +3,27 @@
 
 const TTL_MS = 30 * 60 * 1000; // Strict 30-Minute Ephemeral Message Lifetime
 const MAX_MESSAGES_IN_RAM = 500;
+const NONCE_DEDUP_TTL_MS = 60 * 1000;
+const SOCKET_DUP_WINDOW_MS = 500;
 const STORAGE_KEY_MESSAGES = 'ephemeral_public_messages_v1';
+const UNSAFE_CHARS_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+
+function mintOpaqueHexId() {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+function sanitizeNonce(raw) {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 64) return undefined;
+  return /^[A-Za-z0-9_-]+$/.test(trimmed) ? trimmed : undefined;
+}
 
 // 1x1 Solid Dark (#09090b) PNG Base64 for Lightweight Edge Fallback Icon Serving
 const SOLID_DARK_PNG_B64 =
@@ -315,6 +335,8 @@ export class WhisperNetHub {
     this.env = env;
     this.clients = new Set();
     this.messages = [];
+    this.nonceDedupMap = new Map();
+    this.socketLastMessage = new WeakMap();
     this.initialized = false;
   }
 
@@ -392,22 +414,42 @@ export class WhisperNetHub {
   }
 
   // Zero-Latency Append: Broadcasts to all connected sockets BEFORE disk storage write completes
-  appendMessageFast(rawContent, rawClientId, senderWs = null) {
+  appendMessageFast(rawContent, rawClientNonce, senderWs = null) {
     this.purgeExpiredMessagesInMemory();
-    const content = String(rawContent || '').trim();
+    const content = String(rawContent || '').replace(UNSAFE_CHARS_REGEX, '').trim();
     if (!content) return null;
     const truncated = content.slice(0, 2000);
     const now = Date.now();
-    const id =
-      rawClientId && typeof rawClientId === 'string' && rawClientId.trim().length > 0
-        ? rawClientId.trim().slice(0, 64)
-        : `MSG-${now}-${Math.random().toString(36).substring(2, 9).toUpperCase()}`;
+    const clientNonce = sanitizeNonce(rawClientNonce);
 
-    const existing = this.messages.find((m) => m.id === id);
-    if (existing) return existing;
+    if (this.nonceDedupMap.size > 0) {
+      for (const [k, v] of this.nonceDedupMap) {
+        if (v.expiresAt <= now) this.nonceDedupMap.delete(k);
+      }
+    }
+
+    if (clientNonce) {
+      const existing = this.nonceDedupMap.get(clientNonce);
+      if (existing && existing.expiresAt > now) {
+        return existing.record;
+      }
+    }
+
+    if (senderWs) {
+      const recent = this.socketLastMessage.get(senderWs);
+      if (recent && recent.content === truncated && now - recent.at <= SOCKET_DUP_WINDOW_MS) {
+        if (clientNonce) {
+          this.nonceDedupMap.set(clientNonce, {
+            record: recent.record,
+            expiresAt: now + NONCE_DEDUP_TTL_MS,
+          });
+        }
+        return recent.record;
+      }
+    }
 
     const record = {
-      id,
+      id: mintOpaqueHexId(),
       content: truncated,
       timestamp: now,
       expiresAt: now + TTL_MS,
@@ -418,12 +460,28 @@ export class WhisperNetHub {
       this.messages = this.messages.slice(-MAX_MESSAGES_IN_RAM);
     }
 
+    if (senderWs) {
+      this.socketLastMessage.set(senderWs, {
+        content: truncated,
+        at: now,
+        record,
+      });
+    }
+
+    if (clientNonce) {
+      this.nonceDedupMap.set(clientNonce, {
+        record,
+        expiresAt: now + NONCE_DEDUP_TTL_MS,
+      });
+    }
+
     // 1. Broadcast IMMEDIATELY in-memory to all other connected peers (0ms I/O wait)
     this.broadcast(
       {
         type: 'message:created',
         message: record,
         ttlMs: TTL_MS,
+        serverTime: now,
       },
       senderWs
     );
@@ -451,6 +509,7 @@ export class WhisperNetHub {
           type: 'messages:sync',
           messages: this.messages,
           ttlMs: TTL_MS,
+          serverTime: Date.now(),
         })
       );
     } catch {
@@ -461,16 +520,20 @@ export class WhisperNetHub {
       try {
         const data = JSON.parse(String(event.data || '{}'));
         if (data.type === 'ping') {
-          server.send(JSON.stringify({ type: 'pong', timestamp: Date.now() }));
-        } else if (data.type === 'message:send' && data.content) {
-          const record = this.appendMessageFast(data.content, data.id, server);
+          const now = Date.now();
+          server.send(JSON.stringify({ type: 'pong', timestamp: now, serverTime: now }));
+        } else if (data.type === 'message:send' && typeof data.content === 'string') {
+          const clientNonce = sanitizeNonce(data.clientNonce ?? data.id);
+          const record = this.appendMessageFast(data.content, clientNonce, server);
           if (record) {
             server.send(
               JSON.stringify({
                 type: 'message:ack',
                 id: record.id,
+                clientNonce,
                 message: record,
                 ttlMs: TTL_MS,
+                serverTime: Date.now(),
               })
             );
           }
@@ -516,12 +579,14 @@ export class WhisperNetHub {
       (pathname === '/api/messages' || pathname === '/api/global/messages') &&
       request.method === 'GET'
     ) {
+      const now = Date.now();
       return jsonResponse(
         {
           ok: true,
           ttlMs: TTL_MS,
           messages: this.messages,
-          timestamp: Date.now(),
+          timestamp: now,
+          serverTime: now,
         },
         200,
         request,
@@ -535,7 +600,8 @@ export class WhisperNetHub {
       request.method === 'POST'
     ) {
       const body = await request.json().catch(() => ({}));
-      const content = String(body.content || '').trim();
+      const content = String(body.content || '').replace(UNSAFE_CHARS_REGEX, '').trim();
+      const clientNonce = sanitizeNonce(body.clientNonce ?? body.id);
       if (!content) {
         return jsonResponse(
           { ok: false, error: 'Message content cannot be empty.' },
@@ -553,13 +619,16 @@ export class WhisperNetHub {
         );
       }
 
-      const record = this.appendMessageFast(content, body.id);
+      const record = this.appendMessageFast(content, clientNonce);
+      const now = Date.now();
       return jsonResponse(
         {
           ok: true,
+          clientNonce,
           message: record,
           ttlMs: TTL_MS,
-          timestamp: Date.now(),
+          timestamp: now,
+          serverTime: now,
         },
         200,
         request,

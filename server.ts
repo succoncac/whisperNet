@@ -17,7 +17,7 @@ const TTL_MS = 30 * 60 * 1000;
 const MAX_MESSAGES_IN_RAM = 500;
 const NONCE_DEDUP_TTL_MS = 60 * 1000;
 const MAX_NONCE_ENTRIES = 1000;
-const SOCKET_DUP_WINDOW_MS = 350;
+const SOCKET_DUP_WINDOW_MS = 500;
 
 // Strip dangerous ASCII control chars and Unicode Bidi overrides (prevents URL spoofing & invisible watermarks)
 const UNSAFE_CHARS_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
