@@ -4,6 +4,12 @@ import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, memo 
 const TTL_MS = 30 * 60 * 1000;
 const BROADCAST_CHANNEL_NAME = 'ephemeral_public_board_sync_v1';
 const WINDOW_STEP = 80;
+const PENDING_MATCH_WINDOW_MS = 20 * 1000;
+const UNSAFE_CHARS_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+
+function sanitizeMessageContent(raw: string): string {
+  return raw.replace(UNSAFE_CHARS_REGEX, '').trim().slice(0, 2000);
+}
 
 // Server-authoritative clock offset so devices with skewed clocks always see exact <= 30:00 TTL
 let serverClockOffsetMs = 0;
@@ -80,7 +86,7 @@ function filterValidMessages(list: PublicMessage[], now: number): PublicMessage[
   return valid;
 }
 
-// O(1) amortized message upsert/ACK update for instant real-time WebSocket frames
+// O(1) amortized message upsert/ACK update with pending-optimistic promotion to eliminate race duplicates
 function upsertMessageFast(
   prev: PublicMessage[],
   incoming: PublicMessage,
@@ -98,21 +104,52 @@ function upsertMessageFast(
       if (!cur.pending && incoming.pending) {
         return prev;
       }
+      const nextLocalKey = incoming.localKey || cur.localKey;
+      const merged: PublicMessage = nextLocalKey ? { ...incoming, localKey: nextLocalKey } : incoming;
       if (
-        cur.pending === incoming.pending &&
-        cur.content === incoming.content &&
-        cur.timestamp === incoming.timestamp
+        cur.pending === merged.pending &&
+        cur.content === merged.content &&
+        cur.timestamp === merged.timestamp &&
+        cur.localKey === merged.localKey
       ) {
         return prev;
       }
-      const prevOk = i === 0 || prev[i - 1].timestamp <= incoming.timestamp;
-      const nextOk = i === prev.length - 1 || incoming.timestamp <= prev[i + 1].timestamp;
+      const prevOk = i === 0 || prev[i - 1].timestamp <= merged.timestamp;
+      const nextOk = i === prev.length - 1 || merged.timestamp <= prev[i + 1].timestamp;
       if (prevOk && nextOk) {
         const next = prev.slice();
-        next[i] = incoming;
+        next[i] = merged;
         return next;
       }
-      return filterValidMessages([...prev, incoming], now);
+      return filterValidMessages([...prev, merged], now);
+    }
+  }
+
+  // If a confirmed server message arrives (e.g., via HTTP POST broadcast) before message:ack,
+  // promote the earliest matching local pending optimistic bubble in-place instead of creating a duplicate
+  if (!incoming.pending) {
+    for (let i = 0; i < prev.length; i++) {
+      const cur = prev[i];
+      if (
+        cur.pending &&
+        cur.content === incoming.content &&
+        Math.abs(cur.timestamp - incoming.timestamp) <= PENDING_MATCH_WINDOW_MS
+      ) {
+        const promoted: PublicMessage = {
+          ...incoming,
+          pending: false,
+          localKey: cur.localKey || cur.id,
+        };
+        const prevOk = i === 0 || prev[i - 1].timestamp <= promoted.timestamp;
+        const nextOk = i === prev.length - 1 || promoted.timestamp <= prev[i + 1].timestamp;
+        if (prevOk && nextOk) {
+          const next = prev.slice();
+          next[i] = promoted;
+          return next;
+        }
+        const withoutPending = prev.filter((_, idx) => idx !== i);
+        return filterValidMessages([...withoutPending, promoted], now);
+      }
     }
   }
 
@@ -138,7 +175,7 @@ function confirmOptimisticMessage(
   now: number
 ): PublicMessage[] {
   if (!clientNonce) {
-    return upsertMessageFast(prev, confirmed, now);
+    return upsertMessageFast(prev, { ...confirmed, pending: false }, now);
   }
   const cutoff = now - TTL_MS;
   if (confirmed.timestamp < cutoff) return prev;
@@ -151,8 +188,12 @@ function confirmOptimisticMessage(
     const cur = prev[i];
     if (cur.id === confirmed.id) {
       foundServerIdx = i;
+      if (cur.localKey) {
+        matchedLocalKey = cur.localKey;
+      }
     }
-    if (cur.id === clientNonce || cur.localKey === clientNonce) {
+    // Only treat an entry as the pending optimistic nonce placeholder if its id is still clientNonce
+    if (cur.id === clientNonce) {
       foundNonceIdx = i;
       matchedLocalKey = cur.localKey || clientNonce;
     }
@@ -162,7 +203,16 @@ function confirmOptimisticMessage(
     ? { ...confirmed, pending: false, localKey: matchedLocalKey }
     : { ...confirmed, pending: false };
 
-  if (foundNonceIdx !== -1 && foundServerIdx === -1) {
+  // Already promoted to server ID (e.g. via broadcast or sync before ACK arrived)
+  if (foundServerIdx !== -1) {
+    const base =
+      foundNonceIdx !== -1 && foundNonceIdx !== foundServerIdx
+        ? prev.filter((_, idx) => idx !== foundNonceIdx)
+        : prev;
+    return upsertMessageFast(base, nextRecord, now);
+  }
+
+  if (foundNonceIdx !== -1) {
     const prevOk = foundNonceIdx === 0 || prev[foundNonceIdx - 1].timestamp <= nextRecord.timestamp;
     const nextOk =
       foundNonceIdx === prev.length - 1 || nextRecord.timestamp <= prev[foundNonceIdx + 1].timestamp;
@@ -171,42 +221,73 @@ function confirmOptimisticMessage(
       next[foundNonceIdx] = nextRecord;
       return next;
     }
+    const withoutNonce = prev.filter((_, idx) => idx !== foundNonceIdx);
+    return upsertMessageFast(withoutNonce, nextRecord, now);
   }
 
-  const withoutNonce =
-    foundNonceIdx !== -1 ? prev.filter((_, idx) => idx !== foundNonceIdx) : prev;
-  return upsertMessageFast(withoutNonce, nextRecord, now);
+  return upsertMessageFast(prev, nextRecord, now);
 }
 
-// O(N) reconciliation helper keeping unconfirmed optimistic messages not yet on server
+// O(N) reconciliation helper that promotes matched pending bubbles and preserves only genuinely unsent drafts
 function mergeServerMessages(
   prev: PublicMessage[],
   serverMessages: PublicMessage[],
   now: number
 ): PublicMessage[] {
   const serverIds = new Set<string>();
+  const confirmedPrevIds = new Set<string>();
   const existingLocalKeys = new Map<string, string>();
   for (let i = 0; i < prev.length; i++) {
     const m = prev[i];
+    if (!m.pending) {
+      confirmedPrevIds.add(m.id);
+    }
     if (m.localKey) {
       existingLocalKeys.set(m.id, m.localKey);
     }
   }
 
   const normalizedServer: PublicMessage[] = [];
+  const claimedServerIndices = new Set<number>();
   for (let i = 0; i < serverMessages.length; i++) {
     const srv = serverMessages[i];
     if (srv && typeof srv.id === 'string') {
       serverIds.add(srv.id);
       const localKey = existingLocalKeys.get(srv.id);
+      const idx = normalizedServer.length;
       normalizedServer.push(localKey ? { ...srv, pending: false, localKey } : { ...srv, pending: false });
+      if (confirmedPrevIds.has(srv.id)) {
+        claimedServerIndices.add(idx);
+      }
     }
   }
 
   const pendingOnly: PublicMessage[] = [];
   for (let i = 0; i < prev.length; i++) {
     const m = prev[i];
-    if (m.pending && !serverIds.has(m.id)) {
+    if (!m.pending || serverIds.has(m.id)) continue;
+
+    // Match against an unclaimed server record with identical content within the pending window
+    let matchedIdx = -1;
+    for (let j = 0; j < normalizedServer.length; j++) {
+      if (claimedServerIndices.has(j)) continue;
+      const srv = normalizedServer[j];
+      if (
+        srv.content === m.content &&
+        Math.abs(srv.timestamp - m.timestamp) <= PENDING_MATCH_WINDOW_MS
+      ) {
+        matchedIdx = j;
+        break;
+      }
+    }
+
+    if (matchedIdx !== -1) {
+      claimedServerIndices.add(matchedIdx);
+      normalizedServer[matchedIdx] = {
+        ...normalizedServer[matchedIdx],
+        localKey: m.localKey || m.id,
+      };
+    } else {
       pendingOnly.push(m);
     }
   }
@@ -443,7 +524,14 @@ export default function App() {
   const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
   const ackTimeoutsRef = useRef<Map<string, number>>(new Map());
   const pendingAckMsgsRef = useRef<Map<string, PublicMessage>>(new Map());
+  const inFlightHttpRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const lastWsActivityRef = useRef<number>(0);
+
+  // Synchronous composer & IME guards to prevent single-Enter double submissions
+  const draftRef = useRef<string>('');
+  const isComposingRef = useRef<boolean>(false);
+  const lastCompositionEndRef = useRef<number>(0);
+  const lastSubmittedRef = useRef<{ text: string; at: number } | null>(null);
 
   // Performance refs to avoid redundant reflows and O(N^2) queue scans
   const scrollRafRef = useRef<number | null>(null);
@@ -669,7 +757,7 @@ export default function App() {
     syncTextareaHeight(inputRef.current, draft);
   }, [draft, syncTextareaHeight]);
 
-  // Clear pending ACK fallback timer when a message is confirmed
+  // Clear pending ACK fallback timer & offline queue entry when a message is confirmed
   const clearAckTimer = useCallback((id: string) => {
     pendingAckMsgsRef.current.delete(id);
     const timer = ackTimeoutsRef.current.get(id);
@@ -677,7 +765,29 @@ export default function App() {
       window.clearTimeout(timer);
       ackTimeoutsRef.current.delete(id);
     }
+    if (offlineQueueRef.current.length > 0) {
+      offlineQueueRef.current = offlineQueueRef.current.filter(
+        (item) => item.id !== id && item.localKey !== id
+      );
+    }
   }, []);
+
+  // Reconcile pending ACK timer when a confirmed server copy arrives via broadcast or sync without clientNonce
+  const reconcilePendingAckByContent = useCallback(
+    (content: string, timestamp: number) => {
+      if (pendingAckMsgsRef.current.size === 0) return;
+      for (const [nonce, pendingMsg] of pendingAckMsgsRef.current) {
+        if (
+          pendingMsg.content === content &&
+          Math.abs(pendingMsg.timestamp - timestamp) <= PENDING_MATCH_WINDOW_MS
+        ) {
+          clearAckTimer(nonce);
+          break;
+        }
+      }
+    },
+    [clearAckTimer]
+  );
 
   // Fetch active public messages (< 30 minutes old) with zero credentials/referrer/cache trace
   const fetchMessages = useCallback(async () => {
@@ -691,6 +801,15 @@ export default function App() {
       if (data && data.ok && Array.isArray(data.messages)) {
         syncServerClock(data.serverTime ?? data.timestamp);
         const now = getSyncedNow();
+        for (let i = 0; i < data.messages.length; i++) {
+          const srvMsg = data.messages[i];
+          if (srvMsg && typeof srvMsg.id === 'string') {
+            clearAckTimer(srvMsg.id);
+            if (typeof srvMsg.content === 'string' && typeof srvMsg.timestamp === 'number') {
+              reconcilePendingAckByContent(srvMsg.content, srvMsg.timestamp);
+            }
+          }
+        }
         setMessages((prev) => mergeServerMessages(prev, data.messages, now));
       }
     } catch {
@@ -698,42 +817,55 @@ export default function App() {
     } finally {
       setHasLoadedOnce(true);
     }
-  }, []);
+  }, [clearAckTimer, reconcilePendingAckByContent]);
 
-  // Send a single message over HTTP POST fallback and reconcile opaque server ID
+  // Send a single message over HTTP POST fallback (deduplicated per clientNonce) and reconcile opaque server ID
   const postMessageHttp = useCallback(
-    async (msg: PublicMessage): Promise<boolean> => {
+    (msg: PublicMessage): Promise<boolean> => {
       const clientNonce = msg.localKey || msg.id;
-      try {
-        const res = await fetch('/api/messages', {
-          method: 'POST',
-          credentials: 'omit',
-          referrerPolicy: 'no-referrer',
-          cache: 'no-store',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ clientNonce, content: msg.content }),
-        });
-        const data = await res.json();
-        if (res.ok && data && data.ok && data.message) {
-          syncServerClock(data.serverTime ?? data.timestamp);
-          clearAckTimer(clientNonce);
-          const confirmed: PublicMessage = { ...data.message, pending: false };
-          setMessages((prev) => confirmOptimisticMessage(prev, confirmed, clientNonce, getSyncedNow()));
-          try {
-            broadcastChannelRef.current?.postMessage({
-              type: 'message:ack',
-              clientNonce,
-              message: confirmed,
-            });
-          } catch {
-            // Ignore BroadcastChannel errors
-          }
-          return true;
-        }
-      } catch {
-        // Network error
+      const existingPromise = inFlightHttpRef.current.get(clientNonce);
+      if (existingPromise) {
+        return existingPromise;
       }
-      return false;
+
+      pendingAckMsgsRef.current.set(clientNonce, msg);
+      const requestPromise = (async (): Promise<boolean> => {
+        try {
+          const res = await fetch('/api/messages', {
+            method: 'POST',
+            credentials: 'omit',
+            referrerPolicy: 'no-referrer',
+            cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ clientNonce, content: msg.content }),
+          });
+          const data = await res.json();
+          if (res.ok && data && data.ok && data.message) {
+            syncServerClock(data.serverTime ?? data.timestamp);
+            clearAckTimer(clientNonce);
+            const confirmed: PublicMessage = { ...data.message, pending: false };
+            setMessages((prev) => confirmOptimisticMessage(prev, confirmed, clientNonce, getSyncedNow()));
+            try {
+              broadcastChannelRef.current?.postMessage({
+                type: 'message:ack',
+                clientNonce,
+                message: confirmed,
+              });
+            } catch {
+              // Ignore BroadcastChannel errors
+            }
+            return true;
+          }
+        } catch {
+          // Network error
+        } finally {
+          inFlightHttpRef.current.delete(clientNonce);
+        }
+        return false;
+      })();
+
+      inFlightHttpRef.current.set(clientNonce, requestPromise);
+      return requestPromise;
     },
     [clearAckTimer]
   );
@@ -856,8 +988,8 @@ export default function App() {
             setMessages((prev) =>
               confirmOptimisticMessage(prev, { ...payload.message, pending: false }, clientNonce, now)
             );
-          } else if (payload.type === 'message:created' && payload.message) {
-            setMessages((prev) => upsertMessageFast(prev, payload.message, now));
+          } else if (payload.type === 'message:created' && payload.message && !payload.message.pending) {
+            setMessages((prev) => upsertMessageFast(prev, { ...payload.message, pending: false }, now));
           }
         } catch {
           // Ignore event parse errors
@@ -957,6 +1089,7 @@ export default function App() {
         wsRef.current = ws;
 
         ws.onopen = () => {
+          if (wsRef.current !== ws) return;
           retryAttempt = 0;
           lastWsActivityRef.current = Date.now();
           setIsOffline(false);
@@ -968,6 +1101,7 @@ export default function App() {
         };
 
         ws.onmessage = (event) => {
+          if (wsRef.current !== ws) return;
           lastWsActivityRef.current = Date.now();
           clearPongWatchdog();
           try {
@@ -996,6 +1130,12 @@ export default function App() {
               }
             } else if (data.type === 'message:created' && data.message) {
               clearAckTimer(data.message.id);
+              if (
+                typeof data.message.content === 'string' &&
+                typeof data.message.timestamp === 'number'
+              ) {
+                reconcilePendingAckByContent(data.message.content, data.message.timestamp);
+              }
               const incoming: PublicMessage = { ...data.message, pending: false };
               setMessages((prev) => upsertMessageFast(prev, incoming, now));
               setHasLoadedOnce(true);
@@ -1010,7 +1150,12 @@ export default function App() {
             } else if (data.type === 'messages:sync' && Array.isArray(data.messages)) {
               for (let i = 0; i < data.messages.length; i++) {
                 const srvMsg = data.messages[i];
-                if (srvMsg && srvMsg.id) clearAckTimer(srvMsg.id);
+                if (srvMsg && srvMsg.id) {
+                  clearAckTimer(srvMsg.id);
+                  if (typeof srvMsg.content === 'string' && typeof srvMsg.timestamp === 'number') {
+                    reconcilePendingAckByContent(srvMsg.content, srvMsg.timestamp);
+                  }
+                }
               }
               setMessages((prev) => mergeServerMessages(prev, data.messages, now));
               setHasLoadedOnce(true);
@@ -1021,12 +1166,14 @@ export default function App() {
         };
 
         ws.onclose = () => {
+          if (wsRef.current !== ws) return;
           clearHeartbeat();
-          if (wsRef.current === ws) {
-            wsRef.current = null;
-          }
+          wsRef.current = null;
           flushPendingAckViaHttp();
           if (!isMounted) return;
+          if (reconnectTimer !== null) {
+            window.clearTimeout(reconnectTimer);
+          }
           const delay =
             Math.min(4000, 150 * Math.pow(1.7, retryAttempt)) + Math.floor(Math.random() * 100);
           retryAttempt += 1;
@@ -1038,6 +1185,9 @@ export default function App() {
         };
       } catch {
         if (!isMounted) return;
+        if (reconnectTimer !== null) {
+          window.clearTimeout(reconnectTimer);
+        }
         const delay = Math.min(5000, 800 * Math.pow(1.5, retryAttempt));
         retryAttempt += 1;
         reconnectTimer = window.setTimeout(connectWebSocket, delay);
@@ -1091,7 +1241,14 @@ export default function App() {
         wsRef.current.close();
       }
     };
-  }, [clearAckTimer, enqueueOfflineMessage, fetchMessages, flushOfflineQueue, postMessageHttp]);
+  }, [
+    clearAckTimer,
+    enqueueOfflineMessage,
+    fetchMessages,
+    flushOfflineQueue,
+    postMessageHttp,
+    reconcilePendingAckByContent,
+  ]);
 
   // Exact 1-second 30-minute TTL expiration cleaner (O(1) fast-path, zero re-render if nothing expired)
   useEffect(() => {
@@ -1147,7 +1304,7 @@ export default function App() {
   // Zero-Latency Non-Blocking Message Dispatch (CSPRNG local nonce -> server-minted opaque ID)
   const dispatchMessage = useCallback(
     (rawText: string) => {
-      const text = rawText.trim();
+      const text = sanitizeMessageContent(rawText);
       if (!text) return;
 
       const now = getSyncedNow();
@@ -1166,30 +1323,43 @@ export default function App() {
       setUnreadCount(0);
       setMessages((prev) => upsertMessageFast(prev, optimisticMsg, now));
 
-      try {
-        broadcastChannelRef.current?.postMessage({
-          type: 'message:created',
-          message: optimisticMsg,
-        });
-      } catch {
-        // Ignore BroadcastChannel errors
-      }
-
       sendWithWsOrFallback(optimisticMsg);
     },
     [sendWithWsOrFallback]
   );
 
+  const handleDraftChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const val = e.target.value;
+    draftRef.current = val;
+    setDraft(val);
+  }, []);
+
   const submitCurrentDraft = useCallback(() => {
-    const text = draft.trim();
+    const rawValue = inputRef.current ? inputRef.current.value : draftRef.current;
+    const text = sanitizeMessageContent(rawValue);
     if (!text) return;
-    setDraft('');
+
+    // Synchronously clear DOM value + ref BEFORE React state flush so any duplicate
+    // keydown / IME / form submit event in the same tick immediately sees empty input
+    draftRef.current = '';
+    prevDraftLenRef.current = 0;
     if (inputRef.current) {
+      inputRef.current.value = '';
       inputRef.current.style.height = '40px';
       inputRef.current.focus();
     }
+    setDraft('');
+
+    // Belt-and-suspenders guard against accidental double-trigger of identical text (< 300ms)
+    const now = Date.now();
+    const last = lastSubmittedRef.current;
+    if (last && last.text === text && now - last.at < 300) {
+      return;
+    }
+    lastSubmittedRef.current = { text, at: now };
+
     dispatchMessage(text);
-  }, [draft, dispatchMessage]);
+  }, [dispatchMessage]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1297,10 +1467,27 @@ export default function App() {
               ref={inputRef}
               rows={1}
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={handleDraftChange}
+              onCompositionStart={() => {
+                isComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                isComposingRef.current = false;
+                lastCompositionEndRef.current = Date.now();
+              }}
               onKeyDown={(e) => {
+                if (
+                  e.repeat ||
+                  isComposingRef.current ||
+                  e.nativeEvent.isComposing ||
+                  e.keyCode === 229 ||
+                  Date.now() - lastCompositionEndRef.current < 30
+                ) {
+                  return;
+                }
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
+                  e.stopPropagation();
                   submitCurrentDraft();
                 }
               }}

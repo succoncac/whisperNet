@@ -17,6 +17,7 @@ const TTL_MS = 30 * 60 * 1000;
 const MAX_MESSAGES_IN_RAM = 500;
 const NONCE_DEDUP_TTL_MS = 60 * 1000;
 const MAX_NONCE_ENTRIES = 1000;
+const SOCKET_DUP_WINDOW_MS = 350;
 
 // Strip dangerous ASCII control chars and Unicode Bidi overrides (prevents URL spoofing & invisible watermarks)
 const UNSAFE_CHARS_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
@@ -36,6 +37,12 @@ interface NonceEntry {
 interface RateBucket {
   tokens: number;
   lastRefill: number;
+}
+
+interface RecentSocketMessage {
+  content: string;
+  at: number;
+  record: EphemeralMessage;
 }
 
 // Pure In-Memory Ephemeral RAM Message Store (Zero database, zero disk logs, zero sender metadata)
@@ -197,8 +204,20 @@ async function startServer() {
 
   const clients = new Set<WebSocket>();
   const aliveSockets = new WeakMap<WebSocket, boolean>();
-  // Zero-IP ephemeral per-socket rate limiter (garbage-collected immediately on disconnect)
+  // Zero-IP ephemeral per-socket rate limiter & burst-duplicate guard (garbage-collected on disconnect)
   const socketRateBuckets = new WeakMap<WebSocket, RateBucket>();
+  const socketLastMessage = new WeakMap<WebSocket, RecentSocketMessage>();
+
+  function rememberNonce(clientNonce: string, record: EphemeralMessage, now: number) {
+    if (nonceDedupMap.size >= MAX_NONCE_ENTRIES) {
+      const oldestKey = nonceDedupMap.keys().next().value;
+      if (oldestKey) nonceDedupMap.delete(oldestKey);
+    }
+    nonceDedupMap.set(clientNonce, {
+      record,
+      expiresAt: now + NONCE_DEDUP_TTL_MS,
+    });
+  }
 
   function consumeSocketToken(ws: WebSocket): boolean {
     const now = Date.now();
@@ -248,6 +267,17 @@ async function startServer() {
       }
     }
 
+    // Zero-IP per-socket burst-duplicate guard (blocks OS/IME/Enter double-fire even with different nonces)
+    if (senderWs) {
+      const recent = socketLastMessage.get(senderWs);
+      if (recent && recent.content === truncated && now - recent.at <= SOCKET_DUP_WINDOW_MS) {
+        if (clientNonce) {
+          rememberNonce(clientNonce, recent.record, now);
+        }
+        return recent.record;
+      }
+    }
+
     const record: EphemeralMessage = {
       id: mintOpaqueMessageId(),
       content: truncated,
@@ -260,15 +290,16 @@ async function startServer() {
       memoryMessages = memoryMessages.slice(-MAX_MESSAGES_IN_RAM);
     }
 
-    if (clientNonce) {
-      if (nonceDedupMap.size >= MAX_NONCE_ENTRIES) {
-        const oldestKey = nonceDedupMap.keys().next().value;
-        if (oldestKey) nonceDedupMap.delete(oldestKey);
-      }
-      nonceDedupMap.set(clientNonce, {
+    if (senderWs) {
+      socketLastMessage.set(senderWs, {
+        content: truncated,
+        at: now,
         record,
-        expiresAt: now + NONCE_DEDUP_TTL_MS,
       });
+    }
+
+    if (clientNonce) {
+      rememberNonce(clientNonce, record, now);
     }
 
     // Broadcast ONLY server-minted opaque record to all other connected clients (zero sender metadata)
